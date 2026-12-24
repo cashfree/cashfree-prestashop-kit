@@ -23,9 +23,6 @@ class CashfreePaymentModuleFrontController extends ModuleFrontController
         parent::__construct();
     }
 
-    /**
-     * @return void
-     */
     public function postProcess()
     {
 

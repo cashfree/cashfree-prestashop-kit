@@ -20,10 +20,6 @@ class CashfreeValidationModuleFrontController extends ModuleFrontController
         parent::__construct();
     }
 
-    /**
-     * @throws PrestaShopDatabaseException
-     * @throws PrestaShopException
-     */
     public function postProcess()
     {		
 		$Cashfree = new Cashfree();

@@ -6,9 +6,6 @@ class CashfreeNotifyModuleFrontController extends ModuleFrontController
 
     public $isLogged = false;
 
-    /**
-     * @throws PrestaShopException
-     */
     public function __construct()
     {
 		
@@ -24,18 +21,17 @@ class CashfreeNotifyModuleFrontController extends ModuleFrontController
         parent::__construct();
     }
 
-    /**
-     * @throws PrestaShopDatabaseException
-     * @throws PrestaShopException
-     */
     public function postProcess()
     {
-        sleep(30);
         $cashfree = new Cashfree();
-        $cashfree->returnSuccess($_POST, "Notify Url");
-		echo "OK";				
-		exit;		                                
+        $status = $cashfree->handleWebhook(
+            (string)file_get_contents('php://input'),
+            isset($_SERVER['HTTP_X_WEBHOOK_TIMESTAMP']) ? (string)$_SERVER['HTTP_X_WEBHOOK_TIMESTAMP'] : '',
+            isset($_SERVER['HTTP_X_WEBHOOK_SIGNATURE']) ? (string)$_SERVER['HTTP_X_WEBHOOK_SIGNATURE'] : ''
+        );
+        http_response_code($status);
+        echo $status === 200 ? 'OK' : 'ERROR';
+        exit;
     }
-    
 
 }

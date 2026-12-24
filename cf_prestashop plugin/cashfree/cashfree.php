@@ -1,7 +1,4 @@
 <?php
-/**
- * CASHFREE
- */
 use PrestaShop\PrestaShop\Core\Payment\PaymentOption;
 
 if (!defined('_PS_VERSION_'))
@@ -16,7 +13,7 @@ class Cashfree extends PaymentModule
     {
         $this->name = 'cashfree';
         $this->tab = 'payments_gateways';
-        $this->version = '2.2.0';
+        $this->version = '2.2.1';
         $this->author = 'Cashfree';
         $this->need_instance = 1;
         $this->bootstrap = true;       
@@ -52,7 +49,7 @@ class Cashfree extends PaymentModule
         $state_exist = false;
         $states = OrderState::getOrderStates((int)$this->context->language->id);
  
-        // check if order state exist
+
         foreach ($states as $state) {
             if (in_array($name, $state)) {
                 $state_exist = true;
@@ -60,9 +57,9 @@ class Cashfree extends PaymentModule
             }
         }
  
-        // If the state does not exist, we create it.
+
         if (!$state_exist) {
-            // create new order state
+
 			$order_state = new OrderState();
 			$order_state->id_order_state = 21;
             $order_state->color = '#d30016';
@@ -74,7 +71,7 @@ class Cashfree extends PaymentModule
             foreach ($languages as $language)
                 $order_state->name[ $language['id_lang'] ] = $name;
  
-            // Update object
+
             $order_state->add();
         }
  
@@ -116,147 +113,308 @@ class Cashfree extends PaymentModule
 		if ($params['order'] && Validate::isLoadedObject($params['order']) && isset($params['order']->valid))
 		{
 			
-		$this->smarty->assign('cashfree_order', array('id' => $params['order']->id, 'valid' => $params['order']->valid, 'errmsg'=>$errmsg));
+		$pending = (int)$params['order']->getCurrentState() === (int)Configuration::get('CASHFREE_PENDING_OSID');
+		$this->smarty->assign('cashfree_order', array('id' => $params['order']->id, 'valid' => $params['order']->valid, 'errmsg'=>$errmsg, 'pending' => $pending));
 
 			return $this->display(__FILE__, '/tpl/order-confirmation.tpl');
 		}
     }
 
-    /**
-     * @throws PrestaShopException
-     * @throws PrestaShopDatabaseException
-     * @throws Exception
-     */
     public function returnSuccess($params, $response_url){
-		$orderId = $params['order_id'];
-		list($oid) = explode('_', $orderId);
-		try 
-		{
-			$apiEndpoint = (Configuration::get('CASHFREE_MODE') == 'N') ? 'https://api.cashfree.com' : 'https://sandbox.cashfree.com';
-		
-			$enqUrl = $apiEndpoint.'/pg/orders/'.$orderId.'/payments';
-            $timeout = 30;
-            $header = array(
-                'Content-Type: application/json',
-                'x-client-id:'.Configuration::get('CASHFREE_APP_ID'),
-                'x-client-secret:'.Configuration::get('CASHFREE_SKEY'),
-                'x-api-version:'.$this::API_VERSION_20230801
-            );
-
-            $ch = curl_init();
-            curl_setopt($ch, CURLOPT_URL,$enqUrl);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
-            curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
-            $curl_result=curl_exec ($ch);
-            curl_close ($ch);
-
-            $cfOrder = json_decode($curl_result);
-		}
-		catch(Exception $e)
-        {
-            $error = $e->getMessage();
-            Logger::addLog("Payment Failed for cart# ".$oid." Error: ". $error, 4);
-
-            echo 'Error! Please contact the seller directly for assistance.</br>';
-            echo 'Cart ID: '.$oid.'</br>';
-            echo 'Error: '.$error.'</br>';
-
-            exit;
+        $orderId = isset($params['order_id']) && is_string($params['order_id']) ? $params['order_id'] : '';
+        $cart = $this->loadCart($orderId);
+        if (!$cart) {
+            $this->rejectPayment('unknown order_id');
         }
-        $errorMessageList['CANCELLED'] = 'Payment has been cancelled';
-        $errorMessageList['PENDING'] = 'Payment is under review.';
-        $errorMessageList['FLAGGED'] = 'Payment is under flagged';
-        $errorMessageList['FAILED'] = 'Payment failed';
-        $cart = $this->context->cart;
-        $customer = new Customer($cart->id_customer);
 
-        if (is_array($cfOrder) && isset($cfOrder[0]) && is_object($cfOrder[0]) && isset($cfOrder[0]->payment_status) && $cfOrder[0]->payment_status === 'SUCCESS') {
-            $payments = $cfOrder[0];
-            if ($cart->OrderExists()) {
-                $order = new Order((int)Order::getOrderByCartId($oid));
-                $query = http_build_query([
-                    'controller'    => 'order-confirmation',
-                    'id_cart'       => (int)$cart->id,
-                    'id_module'     => (int)$this->id,
-                    'id_order'      => (int)$this->currentOrder,
-                    'key'           => $this->context->customer->secure_key,
-                ], '', '&');
 
-                Logger::addLog("Already Order Exist. Payment Successful for cart#".$oid.". Cashfree reference id: ".$payments->cf_payment_id. " Success Url: ".$response_url, 1);
-                return 'index.php?' . $query;;
+        $visitor = $this->context->customer;
+        $isOwner = (int)$visitor->id > 0 && (int)$visitor->id === (int)$cart->id_customer;
+
+        $result = $this->processPayment($orderId, $cart, $isOwner);
+        Logger::addLog('Cashfree return for cart#'.(int)$cart->id.': '.$result['status'].' Url: '.$response_url, 1);
+
+        if ($result['status'] === 'paid' || $result['status'] === 'pending') {
+            if (!$isOwner) {
+                $this->redirectToCheckout('Your payment was received. Sign in or check your email for your order.');
             }
-            $extra_vars['transaction_id'] = $payments->cf_payment_id;
-            $orderValidate = $this->validateOrder(
-                $cart->id,
-                (int)Configuration::get('CASHFREE_OSID'),
-                $cart->getOrderTotal(true, Cart::BOTH),
-                $this->displayName,
-                null,
-                $extra_vars,
-                null,
-                false,
-                $customer->secure_key);
-            Logger::addLog("Payment Successful for cart#".$oid.". Cashfree reference id: ".$payments->cf_payment_id . " Ret=" . (int)$orderValidate." Success Url: ".$response_url, 1);
-
-            $query = http_build_query([
+            $customer = new Customer($cart->id_customer);
+            return 'index.php?' . http_build_query([
                 'controller'    => 'order-confirmation',
                 'id_cart'       => (int)$cart->id,
                 'id_module'     => (int)$this->id,
-                'id_order'      => (int)$this->currentOrder,
-                'key'           => $this->context->customer->secure_key,
+                'id_order'      => (int)$result['id_order'],
+                'key'           => $customer->secure_key,
             ], '', '&');
+        }
 
-            return 'index.php?' . $query;
-        } else {
-            $referenceId = "";
-            $payment_failed_stid = 6;
-            $errorMessage = $errorMessageList['PENDING'];
-            if(is_array($cfOrder) && isset($cfOrder[0]) && is_object($cfOrder[0])) {
-                $payments = $cfOrder[0];
-                $referenceId = $payments->cf_payment_id;
-                $errorMessage = $errorMessageList[$payments->payment_status];
+        if ($result['status'] !== 'unpaid') {
+            $this->rejectPayment('cart #'.(int)$cart->id.' '.$result['status']);
+        }
 
-                // Handle other cases or errors
-                if($payments->payment_status === 'FAILED') {
-                    $states = OrderState::getOrderStates((int)$this->context->language->id);
-                    // check if order state exist
-                    foreach ($states as $state) {
-                        if (in_array('Payment Failed', $state)) {
-                            $payment_failed_stid = $state['id_order_state'];
-                        }
-                    }
+
+        if ($result['created']) {
+            $duplicate = $cart->duplicate();
+            $this->context->cart = $duplicate['cart'];
+            $this->context->cookie->id_cart = (int)$this->context->cart->id;
+        }
+
+        $messages = array(
+            'CANCELLED' => 'Payment has been cancelled',
+            'FAILED'    => 'Payment failed',
+            'FLAGGED'   => 'Payment is under flagged',
+        );
+        $this->redirectToCheckout(isset($messages[$result['payment_status']]) ? $messages[$result['payment_status']] : 'Payment was not completed.');
+    }
+
+    public function handleWebhook($body, $timestamp, $signature)
+    {
+        $secret = (string)Configuration::get('CASHFREE_SKEY');
+        $expected = base64_encode(hash_hmac('sha256', $timestamp.$body, $secret, true));
+        if ($secret === '' || $timestamp === '' || !hash_equals($expected, $signature)) {
+            Logger::addLog('Cashfree webhook rejected: bad signature', 3);
+            return 401;
+        }
+
+        $data = json_decode($body);
+        $orderId = isset($data->data->order->order_id) && is_string($data->data->order->order_id) ? $data->data->order->order_id : '';
+        $cart = $this->loadCart($orderId);
+        if (!$cart) {
+            return 200;
+        }
+
+        $result = $this->processPayment($orderId, $cart, false);
+        Logger::addLog('Cashfree webhook for cart#'.(int)$cart->id.': '.$result['status'], 1);
+
+
+        return $result['status'] === 'error' ? 500 : 200;
+    }
+
+    protected function loadCart($orderId)
+    {
+        if (!preg_match('/^(\d+)_\d+$/D', $orderId, $matches)) {
+            return null;
+        }
+        $cart = new Cart((int)$matches[1]);
+        return Validate::isLoadedObject($cart) && $cart->id_customer ? $cart : null;
+    }
+
+    protected function processPayment($orderId, $cart, $recordUnpaid)
+    {
+        $lock = 'cashfree_cart_'.(int)$cart->id;
+        if (!Db::getInstance()->getValue("SELECT GET_LOCK('".$lock."', 30)", false)) {
+            return $this->result('error');
+        }
+        try {
+            return $this->syncOrder($orderId, $cart, $recordUnpaid);
+        } finally {
+            Db::getInstance()->getValue("SELECT RELEASE_LOCK('".$lock."')", false);
+        }
+    }
+
+    private function result($status, $idOrder = 0, $paymentStatus = '', $created = false)
+    {
+        return array('status' => $status, 'id_order' => (int)$idOrder, 'payment_status' => $paymentStatus, 'created' => $created);
+    }
+
+    private function syncOrder($orderId, $cart, $recordUnpaid)
+    {
+        $idOrder = (int)Db::getInstance()->getValue('SELECT `id_order` FROM `'._DB_PREFIX_.'orders` WHERE `id_cart` = '.(int)$cart->id, false);
+        $order = $idOrder ? new Order($idOrder) : null;
+        if ($order && $order->module !== $this->name) {
+            return $this->result('was already ordered with another payment method');
+        }
+        $paidState = (int)(Configuration::get('CASHFREE_OSID') ?: Configuration::get('PS_OS_PAYMENT'));
+        if ($order && $this->hasBeenIn($idOrder, $paidState)) {
+            return $this->result('paid', $idOrder);
+        }
+
+        $payments = $this->cashfreeGet('/pg/orders/'.$orderId.'/payments');
+        if (!is_array($payments)) {
+            return $this->result('error');
+        }
+
+        $payment = null;
+        foreach (array('SUCCESS', 'PENDING') as $wanted) {
+            foreach ($payments as $attempt) {
+                if (!$payment && isset($attempt->payment_status) && $attempt->payment_status === $wanted) {
+                    $payment = $attempt;
                 }
             }
-
-            $extra_vars['transaction_id'] = $referenceId;
-            $orderValidate = $this->validateOrder(
-                $cart->id ,
-                $payment_failed_stid,
-                $cart->getOrderTotal(true, Cart::BOTH),
-                $this->displayName,
-                NULL,
-                $extra_vars,
-                NULL,
-                false,
-                $cart->secure_key, NULL);
-            $duplicated_cart = $this->context->cart->duplicate();
-            $this->context->cart = $duplicated_cart['cart'];
-            $this->context->cookie->id_cart = (int)$this->context->cart->id;
-
-            Logger::addLog("Payment failed for cart#".$oid.". Cashfree reference id: ".$referenceId . " Ret=" . (int)$orderValidate." Success Url: ".$response_url, 1);
-
-            Tools::redirectLink($this->context->link->getPageLink('order',null, null, array('error_msg' => $errorMessage)));
         }
-		
-	}
-	
-    /**
-     * Uninstall and clean the module settings
-     *
-     * @return	bool
-     */
+        if (!$payment && isset($payments[0])) {
+            $payment = $payments[0];
+        }
+        $status = isset($payment->payment_status) ? $payment->payment_status : '';
+        $transactionId = isset($payment->cf_payment_id) ? (string)$payment->cf_payment_id : '';
+        $this->prepareContext($cart);
+
+        if ($status === 'SUCCESS' || $status === 'PENDING') {
+            $cfOrder = $this->cashfreeGet('/pg/orders/'.$orderId);
+            if (!is_object($cfOrder) || !isset($cfOrder->order_status, $cfOrder->order_amount, $cfOrder->order_currency)) {
+                return $this->result('error');
+            }
+
+            $total = $order ? $order->total_paid : $cart->getOrderTotal(true, Cart::BOTH);
+            $currency = new Currency($order ? $order->id_currency : $cart->id_currency);
+            if ($cfOrder->order_currency !== $currency->iso_code
+                || number_format((float)$cfOrder->order_amount, 2, '.', '') !== number_format(round((float)$total, 2), 2, '.', '')
+            ) {
+                Logger::addLog('Cashfree order '.$orderId.' does not match cart #'.(int)$cart->id.'. Cashfree reference id: '.$transactionId, 3);
+                return $this->result('does not match the amount paid');
+            }
+        }
+
+        if ($status === 'SUCCESS') {
+            if ($cfOrder->order_status !== 'PAID') {
+                return $this->result('error');
+            }
+            if (!$order) {
+                return $this->result('paid', $this->createOrder($cart, $paidState, $transactionId), $status, true);
+            }
+
+            $awaitingPayment = array(
+                (int)Configuration::get('CASHFREE_PENDING_OSID'),
+                (int)Configuration::get('PS_OS_CANCELED'),
+                (int)Configuration::get('PS_OS_ERROR'),
+                $this->failedState(),
+            );
+            if (!in_array((int)$order->getCurrentState(), $awaitingPayment, true)) {
+                return $this->result('paid', $idOrder, $status);
+            }
+            $this->changeState($order, $paidState);
+            Db::getInstance()->update('order_payment', array('transaction_id' => pSQL($transactionId)),
+                "`order_reference` = '".pSQL($order->reference)."' AND (`transaction_id` IS NULL OR `transaction_id` = '')");
+            return $this->result('paid', $idOrder, $status);
+        }
+
+        if ($status === 'PENDING') {
+            if ($order) {
+                return $this->result('pending', $idOrder, $status);
+            }
+            return $this->result('pending', $this->createOrder($cart, $this->pendingState(), $transactionId), $status, true);
+        }
+
+        $isFailed = $status === 'FAILED';
+        $unpaidState = $isFailed ? $this->failedState() : (int)Configuration::get('PS_OS_CANCELED');
+        if ($order) {
+            if ($status !== '' && (int)$order->getCurrentState() === (int)Configuration::get('CASHFREE_PENDING_OSID')) {
+                $this->changeState($order, $unpaidState);
+            }
+            return $this->result('unpaid', $idOrder, $status);
+        }
+        if (!$recordUnpaid) {
+            return $this->result('unpaid and not recorded', 0, $status);
+        }
+        return $this->result('unpaid', $this->createOrder($cart, $unpaidState, $transactionId), $status, true);
+    }
+
+    private function prepareContext($cart)
+    {
+        $this->context->cart = $cart;
+        $this->context->customer = new Customer($cart->id_customer);
+        $this->context->currency = new Currency($cart->id_currency);
+        $this->context->language = new Language($cart->id_lang);
+    }
+
+    private function createOrder($cart, $state, $transactionId)
+    {
+        $this->validateOrder(
+            (int)$cart->id,
+            (int)$state,
+            $cart->getOrderTotal(true, Cart::BOTH),
+            $this->displayName,
+            null,
+            array('transaction_id' => $transactionId),
+            (int)$cart->id_currency,
+            false,
+            $this->context->customer->secure_key
+        );
+        return (int)$this->currentOrder;
+    }
+
+    private function changeState($order, $state)
+    {
+        if ((int)$order->getCurrentState() === (int)$state) {
+            return;
+        }
+        $history = new OrderHistory();
+        $history->id_order = (int)$order->id;
+        $history->changeIdOrderState((int)$state, $order);
+        $history->addWithemail(true);
+    }
+
+    private function hasBeenIn($idOrder, $state)
+    {
+        return (bool)Db::getInstance()->getValue('SELECT COUNT(*) FROM `'._DB_PREFIX_.'order_history`
+            WHERE `id_order` = '.(int)$idOrder.' AND `id_order_state` = '.(int)$state, false);
+    }
+
+    private function failedState()
+    {
+        foreach (OrderState::getOrderStates((int)$this->context->language->id) as $state) {
+            if (in_array('Payment Failed', $state)) {
+                return (int)$state['id_order_state'];
+            }
+        }
+        return (int)Configuration::get('PS_OS_ERROR');
+    }
+
+    private function pendingState()
+    {
+        $id = (int)Configuration::get('CASHFREE_PENDING_OSID');
+        if ($id && Validate::isLoadedObject(new OrderState($id))) {
+            return $id;
+        }
+        $state = new OrderState();
+        $state->color = '#ff9800';
+        $state->module_name = $this->name;
+        $state->send_email = false;
+        $state->logable = false;
+        $state->invoice = false;
+        $state->paid = false;
+        $state->name = array();
+        foreach (Language::getLanguages(false) as $language) {
+            $state->name[$language['id_lang']] = 'Awaiting Cashfree payment';
+        }
+        $state->add();
+        Configuration::updateValue('CASHFREE_PENDING_OSID', (int)$state->id);
+        return (int)$state->id;
+    }
+
+    protected function redirectToCheckout($message)
+    {
+        Tools::redirectLink($this->context->link->getPageLink('order', null, null, array('error_msg' => $message)));
+        exit;
+    }
+
+    protected function rejectPayment($reason)
+    {
+        Logger::addLog('Cashfree payment rejected: '.$reason, 3);
+        $this->redirectToCheckout('We could not verify your payment. If money was debited, please contact the seller.');
+    }
+
+    protected function cashfreeGet($path)
+    {
+        $apiEndpoint = (Configuration::get('CASHFREE_MODE') == 'N') ? 'https://api.cashfree.com' : 'https://sandbox.cashfree.com';
+        $header = array(
+            'Content-Type: application/json',
+            'x-client-id:'.Configuration::get('CASHFREE_APP_ID'),
+            'x-client-secret:'.Configuration::get('CASHFREE_SKEY'),
+            'x-api-version:'.$this::API_VERSION_20230801
+        );
+
+        $ch = curl_init();
+        curl_setopt($ch, CURLOPT_URL, $apiEndpoint.$path);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
+        $curl_result = curl_exec($ch);
+        curl_close($ch);
+
+        return json_decode($curl_result);
+    }
+
     public function uninstall()
     {
         parent::uninstall();
@@ -320,7 +478,7 @@ class Cashfree extends PaymentModule
     }
 
 	
-	//1.7
+
 
     public function cashfreePaymentOptions($params)
     {
@@ -366,7 +524,7 @@ class Cashfree extends PaymentModule
 
     public function cashfreePaymentReturnNew($params)
     {
-        // Payement return for PS 1.7
+
         if ($this->active == false) {
             return;
         }
@@ -441,7 +599,6 @@ class Cashfree extends PaymentModule
         curl_setopt($ch, CURLOPT_URL,$opUrl);
         curl_setopt($ch,CURLOPT_POSTFIELDS, $cf_request);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
         curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
         $curl_result=curl_exec ($ch);
