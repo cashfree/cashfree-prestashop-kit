@@ -1,4 +1,8 @@
-{if $cashfree_order.valid == 1}
+{if !empty($cashfree_order.pending)}
+<div class="alert alert-warning">
+	{l s='Your payment is still being processed. Please do not pay again. Your order will be updated once the payment is confirmed.' mod='cashfree'}
+</div>
+{elseif $cashfree_order.valid == 1}
 <div class="conf confirmation">
 	{l s='Congratulations! Your order has been saved under' mod='cashfree'}{if isset($cashfree_order.reference)} {l s='the reference' mod='cashfree'} <b>{$cashfree_order.reference|escape:html:'UTF-8'}</b>{else} {l s='the ID' mod='cashfree'} <b>{$cashfree_order.id|escape:html:'UTF-8'}</b>{/if}.
 </div>
